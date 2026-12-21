@@ -1,0 +1,98 @@
+name: Publish verified Fisch Local release
+
+on:
+  push:
+    branches: [main]
+    paths: [release/Fisch-Local-Friends-Source.zip]
+  workflow_dispatch:
+
+concurrency:
+  group: fisch-local-public-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ASSET: Fisch-Local-Friends-Source.zip
+    steps:
+      - name: Verify bundle and publish only changed bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch_sha="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')"
+          if [[ "$branch_sha" != "$GITHUB_SHA" ]]; then
+            echo "A newer commit is already on main."
+            exit 0
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern "$ASSET"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/contents/release/$ASSET?ref=$GITHUB_SHA" \
+              --jq '.content' | base64 --decode > "$ASSET"
+          fi
+          python3 - "$ASSET" <<'PY'
+          import hashlib
+          import re
+          import sys
+          from pathlib import PurePosixPath
+          from zipfile import ZipFile
+
+          with ZipFile(sys.argv[1]) as archive:
+              files = {}
+              total_size = 0
+              for entry in archive.infolist():
+                  if entry.is_dir():
+                      continue
+                  name = entry.filename.replace("\\", "/")
+                  path = PurePosixPath(name)
+                  total_size += entry.file_size
+                  if (path.is_absolute() or any(part in ("", ".", "..") for part in name.split("/"))
+                          or re.search(r"[:\x00-\x1f]", name) or name.casefold() in files
+                          or entry.file_size > 16 * 1024**2 or total_size > 128 * 1024**2
+                          or len(files) >= 3000
+                          or re.search(r"(?i)(^|/)local-data/|\.(exe|dll|bin|log)$|supervised-result|stats-bot\.json|live-stats\.json", name)):
+                      raise SystemExit(f"Unexpected ZIP entry: {name!r}")
+                  files[name.casefold()] = entry
+              required = {"source/main.ahk", "source/license", "source/notice",
+                          "open-panel.cmd", "read-me.txt", "sha256sums.txt"}
+              if not required <= files.keys():
+                  raise SystemExit("Required source or license files are missing")
+              manifest = archive.read(files.pop("sha256sums.txt")).decode("utf-8-sig")
+              verified = set()
+              for line in manifest.splitlines():
+                  expected, separator, name = line.partition("  ")
+                  key = name.casefold()
+                  if separator != "  " or key not in files or key in verified:
+                      raise SystemExit(f"Invalid manifest entry: {name!r}")
+                  actual = hashlib.sha256(archive.read(files[key])).hexdigest()
+                  if actual != expected.lower():
+                      raise SystemExit(f"Checksum mismatch: {name!r}")
+                  verified.add(key)
+              if verified != files.keys():
+                  raise SystemExit("ZIP contains files outside the manifest")
+          print(f"Verified {len(verified)} packaged files")
+          PY
+          digest="$(sha256sum "$ASSET" | cut -d ' ' -f 1)"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            echo "Existing latest release verified: $digest"
+            exit 0
+          fi
+          if gh release download --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --output previous.zip; then
+            if cmp -s "$ASSET" previous.zip; then
+              echo "Latest release already contains this verified ZIP."
+              exit 0
+            fi
+          else
+            echo "Could not verify the current latest release. Try the publishing workflow again."
+            exit 1
+          fi
+          tag="v0.1.$GITHUB_RUN_NUMBER"
+          gh release create "$tag" "$ASSET" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest --title "Fisch Local $tag" \
+            --notes "Verified Windows source ZIP. Install AutoHotkey v2, extract the ZIP, then run Open-Panel.cmd. For updates, use Update-From-Zip.cmd on your existing installation. SHA-256: $digest"
